@@ -1,9 +1,9 @@
 {
   "name": "codexweb",
-  "version": "5.7.1",
+  "version": "5.7.2",
   "description": "CodexWeb Admin Dashboard",
   "homepage": "https://ingeninnovationtech.com",
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "author": "Albert Sandro Mamu",
   "scripts": {
     "build": "vite build",
