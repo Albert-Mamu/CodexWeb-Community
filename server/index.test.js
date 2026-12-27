@@ -2,6 +2,7 @@ const assert = require('node:assert/strict')
 const { createHash, randomBytes } = require('node:crypto')
 const { test } = require('node:test')
 const { createApiServer } = require('./index')
+const { hashPassword } = require('./auth')
 
 const createMemoryDatabase = () => {
   const usersByEmail = new Map()
@@ -11,6 +12,8 @@ const createMemoryDatabase = () => {
   const commentsById = new Map()
   const categoriesById = new Map()
   const mediaById = new Map()
+  const loginAttemptsByIp = new Map()
+  const ipBlocksByAddress = new Map()
   let frontPageSettings = null
   let siteSettings = null
 
@@ -223,7 +226,13 @@ const createMemoryDatabase = () => {
       const item = [...contentById.values()].find(
         (entry) => entry.type === type && entry.slug === slug && entry.status === 'published',
       )
-      return item ? { ...item, category_ids: [...item.category_ids] } : null
+      if (!item) return null
+      const author = [...usersByEmail.values()].find((user) => user.id === item.author_id)
+      return {
+        ...item,
+        author_name: author?.full_name || '',
+        category_ids: [...item.category_ids],
+      }
     },
     async findPublicMediaById(mediaId) {
       const isPublishedFeaturedMedia = [...contentById.values()].some(
@@ -253,6 +262,7 @@ const createMemoryDatabase = () => {
         featured_media_id: content.featuredMediaId,
         parent_id: content.parentId || null,
         menu_location: content.menuLocation || 'header',
+        published_at: content.status === 'published' ? new Date().toISOString() : null,
         category_ids: [...content.categoryIds],
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
@@ -271,6 +281,7 @@ const createMemoryDatabase = () => {
       }
       const existing = contentById.get(content.id)
       if (!existing) return
+      const wasPublished = existing.status === 'published'
       Object.assign(existing, {
         ...content,
         seo_title: content.seoTitle,
@@ -278,6 +289,12 @@ const createMemoryDatabase = () => {
         featured_media_id: content.featuredMediaId,
         parent_id: content.parentId || null,
         menu_location: content.menuLocation || 'header',
+        published_at:
+          content.status !== 'published'
+            ? null
+            : wasPublished
+              ? existing.published_at
+              : new Date().toISOString(),
         category_ids: [...content.categoryIds],
         updated_at: new Date().toISOString(),
       })
@@ -431,6 +448,50 @@ const createMemoryDatabase = () => {
       for (const [hash, session] of sessionsByHash) {
         if (session.expiresAt <= now) sessionsByHash.delete(hash)
       }
+    },
+    async findActiveIpBlock(ipAddress, now) {
+      const block = ipBlocksByAddress.get(ipAddress)
+      return block && (block.is_permanent || block.expires_at > now) ? block : null
+    },
+    async listActiveIpBlocks(now) {
+      return [...ipBlocksByAddress.values()].filter(
+        (block) => block.is_permanent || block.expires_at > now,
+      )
+    },
+    async recordFailedLoginAttempt({ ipAddress, now, windowMs }) {
+      const attempt = loginAttemptsByIp.get(ipAddress)
+      if (!attempt || attempt.window_started_at <= now - windowMs) {
+        loginAttemptsByIp.set(ipAddress, { failed_attempts: 1, window_started_at: now })
+        return 1
+      }
+      attempt.failed_attempts += 1
+      return attempt.failed_attempts
+    },
+    async clearLoginAttempts(ipAddress) {
+      loginAttemptsByIp.delete(ipAddress)
+    },
+    async createTemporaryIpBlock({ ipAddress, expiresAt }) {
+      const current = ipBlocksByAddress.get(ipAddress)
+      if (current?.is_permanent) return
+      ipBlocksByAddress.set(ipAddress, {
+        ip_address: ipAddress,
+        is_permanent: false,
+        expires_at: expiresAt,
+        created_at: new Date().toISOString(),
+      })
+    },
+    async makeIpBlockPermanent(ipAddress) {
+      const current = ipBlocksByAddress.get(ipAddress)
+      ipBlocksByAddress.set(ipAddress, {
+        ip_address: ipAddress,
+        is_permanent: true,
+        expires_at: null,
+        created_at: current?.created_at || new Date().toISOString(),
+      })
+    },
+    async deleteIpBlock(ipAddress) {
+      ipBlocksByAddress.delete(ipAddress)
+      loginAttemptsByIp.delete(ipAddress)
     },
   }
 }
@@ -1258,6 +1319,131 @@ test('registration, login, persisted session, and logout use the database API', 
   assert.equal(updatedPasswordLogin.status, 200)
 })
 
+test('five failed login attempts block the IP for an hour and admins manage its blacklist', async (context) => {
+  const database = createMemoryDatabase()
+  await database.createUser({
+    id: 'login-target',
+    name: 'Login Target',
+    fullName: 'Login Target',
+    username: 'login-target',
+    email: 'login-target@example.com',
+    passwordHash: await hashPassword('correct password'),
+    active: true,
+    role: 'User',
+  })
+  await database.createUser({
+    id: 'ip-admin',
+    name: 'IP Admin',
+    fullName: 'IP Admin',
+    username: 'ip-admin',
+    email: 'ip-admin@example.com',
+    passwordHash: 'unused',
+    active: true,
+    role: 'Admin',
+  })
+  await database.createUser({
+    id: 'ip-user',
+    name: 'IP User',
+    fullName: 'IP User',
+    username: 'ip-user',
+    email: 'ip-user@example.com',
+    passwordHash: 'unused',
+    active: true,
+    role: 'User',
+  })
+
+  const adminToken = randomBytes(32).toString('base64url')
+  await database.createSession({
+    tokenHash: createHash('sha256').update(adminToken).digest('hex'),
+    userId: 'ip-admin',
+    expiresAt: Date.now() + 60 * 60 * 1000,
+  })
+  const userToken = randomBytes(32).toString('base64url')
+  await database.createSession({
+    tokenHash: createHash('sha256').update(userToken).digest('hex'),
+    userId: 'ip-user',
+    expiresAt: Date.now() + 60 * 60 * 1000,
+  })
+
+  let now = Date.now()
+  const server = createApiServer(database, {
+    client: 'mysql',
+    getCurrentTime: () => now,
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  context.after(() => new Promise((resolve) => server.close(resolve)))
+
+  const baseUrl = `http://127.0.0.1:${server.address().port}`
+  const postLogin = (password) =>
+    fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'login-target', password }),
+    })
+  const adminHeaders = { Cookie: `codexweb_session=${adminToken}` }
+  const userHeaders = { Cookie: `codexweb_session=${userToken}` }
+
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    const response = await postLogin('wrong password')
+    assert.equal(response.status, attempt === 5 ? 429 : 401)
+  }
+  const blockedLogin = await postLogin('correct password')
+  assert.equal(blockedLogin.status, 429)
+  assert.equal(blockedLogin.headers.get('retry-after'), '3600')
+  assert.equal((await fetch(`${baseUrl}/api/admin/ip-blacklist`)).status, 401)
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/api/admin/ip-blacklist`, {
+        headers: userHeaders,
+      })
+    ).status,
+    403,
+  )
+
+  const temporaryList = await fetch(`${baseUrl}/api/admin/ip-blacklist`, {
+    headers: adminHeaders,
+  })
+  assert.equal(temporaryList.status, 200)
+  assert.deepEqual(
+    (await temporaryList.json()).blocks.map((block) => block.permanent),
+    [false],
+  )
+
+  const removeTemporary = await fetch(`${baseUrl}/api/admin/ip-blacklist/127.0.0.1`, {
+    method: 'DELETE',
+    headers: adminHeaders,
+  })
+  assert.equal(removeTemporary.status, 200)
+  assert.equal((await postLogin('correct password')).status, 200)
+
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    const response = await postLogin('wrong password')
+    assert.equal(response.status, attempt === 5 ? 429 : 401)
+  }
+  const promote = await fetch(`${baseUrl}/api/admin/ip-blacklist/127.0.0.1/permanent`, {
+    method: 'POST',
+    headers: adminHeaders,
+  })
+  assert.equal(promote.status, 200)
+  const permanentLogin = await postLogin('correct password')
+  assert.equal(permanentLogin.status, 429)
+  assert.equal(permanentLogin.headers.get('retry-after'), null)
+
+  const remove = await fetch(`${baseUrl}/api/admin/ip-blacklist/127.0.0.1`, {
+    method: 'DELETE',
+    headers: adminHeaders,
+  })
+  assert.equal(remove.status, 200)
+
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    const response = await postLogin('wrong password')
+    assert.equal(response.status, attempt === 5 ? 429 : 401)
+  }
+  now += 60 * 60 * 1000
+  const afterExpiry = await postLogin('correct password')
+  assert.equal(afterExpiry.status, 200)
+})
+
 test('users manage posts while admins manage pages and their hierarchy', async (context) => {
   const database = createMemoryDatabase()
   await database.createUser({
@@ -1508,13 +1694,34 @@ test('users manage posts while admins manage pages and their hierarchy', async (
     },
   })
   assert.equal(publishResponse.status, 200)
-  assert.equal((await publishResponse.json()).item.status, 'published')
+  const publishedItem = (await publishResponse.json()).item
+  assert.equal(publishedItem.status, 'published')
+  assert.ok(publishedItem.publishedAt)
+  const originalPublishedAt = publishedItem.publishedAt
+  const republishResponse = await request(`/api/content/${article.id}`, {
+    method: 'PATCH',
+    cookie: authorCookie,
+    body: {
+      type: 'post',
+      title: 'First article',
+      slug: 'first-article',
+      body: `<p>Updated article body</p><img src="/api/media/${media.id}/file">`,
+      status: 'published',
+      seoTitle: 'Updated SEO title',
+      seoDescription: 'Updated description',
+      categoryIds: [category.id],
+      featuredMediaId: media.id,
+    },
+  })
+  assert.equal(republishResponse.status, 200)
+  assert.equal((await republishResponse.json()).item.publishedAt, originalPublishedAt)
   const publicPosts = await request('/api/public/content?type=post')
   assert.equal((await publicPosts.json()).total, 1)
   const publicArticle = await request('/api/public/content/post/first-article')
   assert.equal(publicArticle.status, 200)
   const publicArticleContent = (await publicArticle.json()).item
   assert.equal(publicArticleContent.seoDescription, 'Updated description')
+  assert.equal(publicArticleContent.authorName, 'Content Author')
   assert.match(publicArticleContent.body, /\/api\/public\/media\/[A-Za-z0-9-]+\/file/)
   assert.equal((await request(`/api/public/media/${media.id}/file`)).status, 200)
 
@@ -1564,6 +1771,7 @@ test('users manage posts while admins manage pages and their hierarchy', async (
   const mainPage = (await createMainPage.json()).item
   assert.equal(mainPage.parentId, null)
   assert.equal(mainPage.menuLocation, 'header')
+  assert.ok(mainPage.publishedAt)
 
   const createSubpage = await request('/api/content', {
     method: 'POST',
@@ -1583,6 +1791,7 @@ test('users manage posts while admins manage pages and their hierarchy', async (
   const subpage = (await createSubpage.json()).item
   assert.equal(subpage.parentId, mainPage.id)
   assert.equal(subpage.menuLocation, 'footer')
+  assert.ok(subpage.publishedAt)
 
   const invalidNestedPage = await request('/api/content', {
     method: 'POST',
@@ -1605,7 +1814,9 @@ test('users manage posts while admins manage pages and their hierarchy', async (
   assert.equal((await pageItems.json()).total, 1)
   const publicPages = await request('/api/public/content?type=page')
   assert.equal((await publicPages.json()).total, 2)
-  assert.equal((await request('/api/public/content/page/about')).status, 200)
+  const publicMainPage = await request('/api/public/content/page/about')
+  assert.equal(publicMainPage.status, 200)
+  assert.equal((await publicMainPage.json()).item.authorName, 'Content Admin')
   const publicSubpage = await request('/api/public/content/page/our-team')
   const publicSubpageContent = (await publicSubpage.json()).item
   assert.equal(publicSubpageContent.parentId, mainPage.id)

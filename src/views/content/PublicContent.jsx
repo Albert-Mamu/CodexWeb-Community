@@ -18,10 +18,11 @@ import './PublicContent.scss'
 const excerptFor = (html) => DOMPurify.sanitize(html || '', { ALLOWED_TAGS: [], ALLOWED_ATTR: [] })
 
 const formatDate = (value) => {
+  if (!value) return ''
   const date = new Date(value)
   return Number.isNaN(date.getTime())
     ? ''
-    : new Intl.DateTimeFormat('id-ID', { dateStyle: 'long' }).format(date)
+    : new Intl.DateTimeFormat('id-ID', { dateStyle: 'long', timeStyle: 'short' }).format(date)
 }
 
 const BlogCard = ({ item }) => {
@@ -44,9 +45,9 @@ const BlogCard = ({ item }) => {
         )}
       </Link>
       <div className="public-blog-card-copy">
-        {formatDate(item.createdAt) && (
-          <time className="public-blog-card-date" dateTime={item.createdAt}>
-            {formatDate(item.createdAt)}
+        {formatDate(item.publishedAt || item.createdAt) && (
+          <time className="public-blog-card-date" dateTime={item.publishedAt || item.createdAt}>
+            {formatDate(item.publishedAt || item.createdAt)}
           </time>
         )}
         <h2 className="public-blog-card-title">
@@ -225,6 +226,14 @@ const PageIndex = ({ items }) => {
                   )}
                 </Link>
                 <div className="public-page-card-copy">
+                  {(page.publishedAt || page.createdAt) && (
+                    <time
+                      className="public-blog-card-date"
+                      dateTime={page.publishedAt || page.createdAt}
+                    >
+                      {formatDate(page.publishedAt || page.createdAt)}
+                    </time>
+                  )}
                   <h2>
                     <Link to={pageLink}>{page.title}</Link>
                   </h2>
@@ -409,6 +418,16 @@ const PublicContent = ({ type }) => {
             </Link>
             <article className="public-article">
               <h1>{item.title}</h1>
+              {(item.publishedAt || item.createdAt || item.authorName) && (
+                <div className="public-article-meta">
+                  {(item.publishedAt || item.createdAt) && (
+                    <time dateTime={item.publishedAt || item.createdAt}>
+                      {formatDate(item.publishedAt || item.createdAt)}
+                    </time>
+                  )}
+                  {item.authorName && <span>Oleh {item.authorName}</span>}
+                </div>
+              )}
               {item.featuredMediaId && (
                 <img
                   src={getPublishedMediaFileUrl(item.featuredMediaId)}

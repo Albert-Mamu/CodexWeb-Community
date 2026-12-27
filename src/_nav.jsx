@@ -64,6 +64,13 @@ const _nav = [
     icon: <CIcon icon={cilNotes} customClassName="nav-icon" />,
     adminOnly: true,
   },
+  {
+    component: CNavItem,
+    name: 'IP Blacklist',
+    to: '/ip-blacklist',
+    icon: <CIcon icon={cilSettings} customClassName="nav-icon" />,
+    adminOnly: true,
+  },
 ]
 
 export default _nav

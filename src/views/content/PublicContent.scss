@@ -681,6 +681,15 @@
   line-height: 1.12;
 }
 
+.public-article-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin: -8px 0 25px;
+  color: #7a8497;
+  font-size: 0.875rem;
+}
+
 .public-article-featured {
   display: block;
   width: 100%;

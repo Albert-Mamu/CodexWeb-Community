@@ -3,6 +3,7 @@ require('dotenv').config()
 const { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } = require('node:crypto')
 const { execFile } = require('node:child_process')
 const http = require('node:http')
+const net = require('node:net')
 const os = require('node:os')
 const { promisify } = require('node:util')
 const { createDatabaseClient, getDatabaseConfig, isDuplicateEntryError } = require('./database')
@@ -19,6 +20,9 @@ const FRONT_PAGE_BODY_LIMIT = 64 * 1024
 const COMMENT_BODY_LIMIT = 32 * 1024
 const COMMENT_TEXT_LIMIT = 5000
 const PROFILE_PHOTO_LIMIT = 3 * 1024 * 1024
+const LOGIN_FAILURE_LIMIT = 5
+const LOGIN_FAILURE_WINDOW = 60 * 60 * 1000
+const LOGIN_BLOCK_LENGTH = 60 * 60 * 1000
 const SESSION_LENGTH = 24 * 60 * 60 * 1000
 const REMEMBERED_SESSION_LENGTH = 30 * SESSION_LENGTH
 const GOOGLE_OAUTH_TRANSACTION_LENGTH = 10 * 60 * 1000
@@ -535,6 +539,7 @@ const publicContent = (content, includePublicMediaUrls = false) => ({
     ? content.body.replace(/\/api\/media\/([A-Za-z0-9-]+)\/file/g, '/api/public/media/$1/file')
     : content.body,
   status: content.status,
+  publishedAt: content.published_at,
   seoTitle: content.seo_title || '',
   seoDescription: content.seo_description || '',
   categoryIds: content.category_ids || [],
@@ -543,6 +548,7 @@ const publicContent = (content, includePublicMediaUrls = false) => ({
   menuLocation: content.menu_location || 'header',
   createdAt: content.created_at,
   updatedAt: content.updated_at,
+  ...(includePublicMediaUrls && content.author_name ? { authorName: content.author_name } : {}),
 })
 
 const publicComment = (comment) => ({
@@ -585,6 +591,17 @@ const getDummyPasswordHash = () => {
   return dummyPasswordHashPromise
 }
 
+const normalizeIpAddress = (address) =>
+  address.startsWith('::ffff:') ? address.slice(7) : address.toLowerCase()
+
+const getClientIpAddress = (request) => {
+  const address = request.socket.remoteAddress
+  if (!address || net.isIP(address) === 0) {
+    throw new Error('Unable to determine the client IP address.')
+  }
+  return normalizeIpAddress(address)
+}
+
 const createApiServer = (
   database,
   {
@@ -593,8 +610,29 @@ const createApiServer = (
     googleOAuth = getGoogleOAuthConfig(),
     fetchImplementation = globalThis.fetch,
     getSystemMetrics = readSystemMetrics,
+    getCurrentTime = () => Date.now(),
   },
 ) => {
+  const checkIpBlock = async (request, response) => {
+    const ipAddress = getClientIpAddress(request)
+    const block = await database.findActiveIpBlock(ipAddress, getCurrentTime())
+    if (!block) return false
+    const retryAfter = block.is_permanent
+      ? undefined
+      : Math.max(1, Math.ceil((Number(block.expires_at) - getCurrentTime()) / 1000))
+    sendJson(
+      response,
+      429,
+      {
+        error: block.is_permanent
+          ? 'This IP address is permanently blocked.'
+          : 'Too many failed login attempts. Try again after one hour.',
+      },
+      retryAfter ? { 'Retry-After': String(retryAfter) } : {},
+    )
+    return true
+  }
+
   const requireAdmin = async (request, response) => {
     const token = getSessionToken(request)
     const tokenHash = token ? hashSessionToken(token) : null
@@ -654,6 +692,10 @@ const createApiServer = (
       requestUrl = new URL(request.url, 'http://localhost')
       pathname = requestUrl.pathname
       const adminUserPathMatch = pathname.match(/^\/api\/admin\/users\/([A-Za-z0-9-]+)$/)
+      const adminIpBlockPathMatch = pathname.match(/^\/api\/admin\/ip-blacklist\/([^/]+)$/)
+      const adminIpPermanentPathMatch = pathname.match(
+        /^\/api\/admin\/ip-blacklist\/([^/]+)\/permanent$/,
+      )
       const contentPathMatch = pathname.match(/^\/api\/content\/([A-Za-z0-9-]+)$/)
       const categoryPathMatch = pathname.match(/^\/api\/categories\/([A-Za-z0-9-]+)$/)
       const mediaPathMatch = pathname.match(/^\/api\/media\/([A-Za-z0-9-]+)(\/file)?$/)
@@ -704,6 +746,7 @@ const createApiServer = (
       }
 
       if (pathname === '/api/auth/google/start' && request.method === 'GET') {
+        if (await checkIpBlock(request, response)) return
         const mode = requestUrl.searchParams.get('mode')
         if (!['login', 'register'].includes(mode)) {
           sendJson(response, 400, {
@@ -817,6 +860,8 @@ const createApiServer = (
       }
 
       if (pathname === '/api/auth/login' && request.method === 'POST') {
+        const clientIpAddress = getClientIpAddress(request)
+        if (await checkIpBlock(request, response)) return
         const body = await readJsonBody(request)
         const identifier = normalizeEmail(body.identifier ?? body.email)
         const password = typeof body.password === 'string' ? body.password : ''
@@ -834,10 +879,27 @@ const createApiServer = (
         const passwordHash = user ? user.password_hash : await getDummyPasswordHash()
         const passwordMatches = await verifyPassword(password, passwordHash)
         if (!user || !passwordMatches || !user.active) {
+          const failedAttempts = await database.recordFailedLoginAttempt({
+            ipAddress: clientIpAddress,
+            now: getCurrentTime(),
+            windowMs: LOGIN_FAILURE_WINDOW,
+          })
+          if (failedAttempts >= LOGIN_FAILURE_LIMIT) {
+            const expiresAt = getCurrentTime() + LOGIN_BLOCK_LENGTH
+            await database.createTemporaryIpBlock({ ipAddress: clientIpAddress, expiresAt })
+            sendJson(
+              response,
+              429,
+              { error: 'Too many failed login attempts. This IP address is blocked for one hour.' },
+              { 'Retry-After': String(Math.ceil(LOGIN_BLOCK_LENGTH / 1000)) },
+            )
+            return
+          }
           sendJson(response, 401, { error: 'Invalid username/email or password.' })
           return
         }
 
+        await database.clearLoginAttempts(clientIpAddress)
         const remember = body.remember === true
         const duration = remember ? REMEMBERED_SESSION_LENGTH : SESSION_LENGTH
         const token = randomBytes(32).toString('base64url')
@@ -1438,6 +1500,59 @@ const createApiServer = (
         return
       }
 
+      if (pathname === '/api/admin/ip-blacklist' && request.method === 'GET') {
+        const admin = await requireAdmin(request, response)
+        if (!admin) return
+        const blocks = await database.listActiveIpBlocks(getCurrentTime())
+        sendJson(response, 200, {
+          blocks: blocks.map((block) => ({
+            ipAddress: block.ip_address,
+            permanent: Boolean(block.is_permanent),
+            expiresAt: block.expires_at === null ? null : Number(block.expires_at),
+            createdAt: block.created_at,
+          })),
+        })
+        return
+      }
+
+      if (adminIpPermanentPathMatch && request.method === 'POST') {
+        const admin = await requireAdmin(request, response)
+        if (!admin) return
+        let ipAddress
+        try {
+          ipAddress = decodeURIComponent(adminIpPermanentPathMatch[1]).toLowerCase()
+        } catch {
+          sendJson(response, 400, { error: 'Enter a valid IP address.' })
+          return
+        }
+        if (net.isIP(ipAddress) === 0) {
+          sendJson(response, 400, { error: 'Enter a valid IP address.' })
+          return
+        }
+        await database.makeIpBlockPermanent(normalizeIpAddress(ipAddress))
+        sendJson(response, 200, { message: 'IP address added to the permanent blacklist.' })
+        return
+      }
+
+      if (adminIpBlockPathMatch && request.method === 'DELETE') {
+        const admin = await requireAdmin(request, response)
+        if (!admin) return
+        let ipAddress
+        try {
+          ipAddress = decodeURIComponent(adminIpBlockPathMatch[1]).toLowerCase()
+        } catch {
+          sendJson(response, 400, { error: 'Enter a valid IP address.' })
+          return
+        }
+        if (net.isIP(ipAddress) === 0) {
+          sendJson(response, 400, { error: 'Enter a valid IP address.' })
+          return
+        }
+        await database.deleteIpBlock(normalizeIpAddress(ipAddress))
+        sendJson(response, 200, { message: 'IP block removed.' })
+        return
+      }
+
       if (pathname === '/api/admin/users' && request.method === 'GET') {
         const admin = await requireAdmin(request, response)
         if (!admin) return
@@ -1554,6 +1669,7 @@ const createApiServer = (
       }
 
       if (pathname === '/api/auth/google/callback' && request.method === 'GET') {
+        if (await checkIpBlock(request, response)) return
         if (!isGoogleOAuthConfigured(googleOAuth)) {
           throw createHttpError(
             503,
@@ -1913,6 +2029,7 @@ const createApiServer = (
         [
           '/api/health/db',
           '/api/admin/users',
+          '/api/admin/ip-blacklist',
           '/api/public/content',
           '/api/content',
           '/api/categories',
@@ -1929,6 +2046,8 @@ const createApiServer = (
         ].includes(pathname) ||
         Boolean(
           adminUserPathMatch ||
+          adminIpBlockPathMatch ||
+          adminIpPermanentPathMatch ||
           contentPathMatch ||
           categoryPathMatch ||
           mediaPathMatch ||

@@ -331,21 +331,30 @@ const createContentSchema = async (client, query) => {
     mysql: {
       string: 'VARCHAR',
       longText: 'LONGTEXT',
+      boolean: 'TINYINT(1) NOT NULL DEFAULT 0',
       timestamp: 'TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP',
+      publishedTimestamp: 'TIMESTAMP',
+      currentTimestamp: 'CURRENT_TIMESTAMP',
       suffix: ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
       ifMissing: 'CREATE TABLE IF NOT EXISTS',
     },
     postgres: {
       string: 'VARCHAR',
       longText: 'TEXT',
+      boolean: 'BOOLEAN NOT NULL DEFAULT FALSE',
       timestamp: 'TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP',
+      publishedTimestamp: 'TIMESTAMPTZ',
+      currentTimestamp: 'CURRENT_TIMESTAMP',
       suffix: '',
       ifMissing: 'CREATE TABLE IF NOT EXISTS',
     },
     sqlserver: {
       string: 'NVARCHAR',
       longText: 'NVARCHAR(MAX)',
+      boolean: 'BIT NOT NULL DEFAULT 0',
       timestamp: 'DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()',
+      publishedTimestamp: 'DATETIME2',
+      currentTimestamp: 'SYSUTCDATETIME()',
       suffix: '',
       ifMissing: null,
     },
@@ -414,6 +423,7 @@ const createContentSchema = async (client, query) => {
      slug VARCHAR(191) NOT NULL,
      body ${schema.longText} NOT NULL,
      status VARCHAR(10) NOT NULL,
+     published_at ${schema.publishedTimestamp} NULL,
      seo_title ${schema.string}(255) NULL,
      seo_description ${schema.string}(320) NULL,
      featured_media_id VARCHAR(36) NULL,
@@ -447,6 +457,14 @@ const createContentSchema = async (client, query) => {
   if (!existingContentColumns.has('menu_location')) {
     await query('ALTER TABLE codexweb_content ADD menu_location VARCHAR(10) NULL')
   }
+  if (!existingContentColumns.has('published_at')) {
+    await query(`ALTER TABLE codexweb_content ADD published_at ${schema.publishedTimestamp} NULL`)
+  }
+  await query(
+    `UPDATE codexweb_content
+     SET published_at = created_at
+     WHERE status = 'published' AND published_at IS NULL`,
+  )
   await createTable(
     'codexweb_comments',
     `id VARCHAR(36) NOT NULL PRIMARY KEY,
@@ -474,6 +492,19 @@ const createContentSchema = async (client, query) => {
     `setting_key VARCHAR(100) NOT NULL PRIMARY KEY,
      setting_value ${schema.longText} NOT NULL,
      updated_at ${schema.timestamp}`,
+  )
+  await createTable(
+    'codexweb_login_attempts',
+    `ip_address VARCHAR(45) NOT NULL PRIMARY KEY,
+     failed_attempts INTEGER NOT NULL,
+     window_started_at BIGINT NOT NULL`,
+  )
+  await createTable(
+    'codexweb_ip_blocks',
+    `ip_address VARCHAR(45) NOT NULL PRIMARY KEY,
+     is_permanent ${schema.boolean},
+     expires_at BIGINT NULL,
+     created_at ${schema.timestamp}`,
   )
 }
 
@@ -880,7 +911,7 @@ const createDatabaseClient = (config) => {
         values.push(`%${search}%`, `%${search}%`, `%${search}%`)
       }
       const content = await query(
-        `SELECT id, author_id, type, title, slug, body, status, seo_title, seo_description,
+        `SELECT id, author_id, type, title, slug, body, status, published_at, seo_title, seo_description,
                 featured_media_id, parent_id, menu_location, created_at, updated_at
          FROM codexweb_content
          WHERE ${filters.join(' AND ')}
@@ -910,10 +941,12 @@ const createDatabaseClient = (config) => {
     },
     async findPublishedContentBySlug(type, slug) {
       const rows = await query(
-        `SELECT id, author_id, type, title, slug, body, status, seo_title, seo_description,
-                featured_media_id, parent_id, menu_location, created_at, updated_at
-         FROM codexweb_content
-         WHERE type = ? AND slug = ? AND status = 'published'`,
+        `SELECT c.id, c.author_id, c.type, c.title, c.slug, c.body, c.status, c.published_at,
+                c.seo_title, c.seo_description, c.featured_media_id, c.parent_id, c.menu_location,
+                c.created_at, c.updated_at, u.full_name AS author_name
+         FROM codexweb_content c
+         LEFT JOIN codexweb_users u ON u.id = c.author_id
+         WHERE c.type = ? AND c.slug = ? AND c.status = 'published'`,
         [type, slug],
       )
       if (!rows[0]) return null
@@ -1019,7 +1052,7 @@ const createDatabaseClient = (config) => {
     },
     async findContentById(contentId) {
       const rows = await query(
-        `SELECT id, author_id, type, title, slug, body, status, seo_title, seo_description,
+        `SELECT id, author_id, type, title, slug, body, status, published_at, seo_title, seo_description,
                 featured_media_id, parent_id, menu_location, created_at, updated_at
          FROM codexweb_content WHERE id = ?`,
         [contentId],
@@ -1034,9 +1067,10 @@ const createDatabaseClient = (config) => {
     async createContent(content) {
       await query(
         `INSERT INTO codexweb_content
-          (id, author_id, type, title, slug, body, status, seo_title, seo_description,
+          (id, author_id, type, title, slug, body, status, published_at, seo_title, seo_description,
            featured_media_id, parent_id, menu_location)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 'published' THEN ${schema.currentTimestamp} ELSE NULL END,
+                 ?, ?, ?, ?, ?)`,
         [
           content.id,
           content.authorId,
@@ -1044,6 +1078,7 @@ const createDatabaseClient = (config) => {
           content.title,
           content.slug,
           content.body,
+          content.status,
           content.status,
           content.seoTitle || null,
           content.seoDescription || null,
@@ -1062,7 +1097,13 @@ const createDatabaseClient = (config) => {
     async updateContent(content) {
       await query(
         `UPDATE codexweb_content
-         SET type = ?, title = ?, slug = ?, body = ?, status = ?, seo_title = ?,
+         SET type = ?, title = ?, slug = ?, body = ?,
+             published_at = CASE
+               WHEN status <> 'published' AND ? = 'published' THEN ${schema.currentTimestamp}
+               WHEN ? = 'draft' THEN NULL
+               ELSE published_at
+             END,
+             status = ?, seo_title = ?,
              seo_description = ?, featured_media_id = ?, parent_id = ?, menu_location = ?,
              updated_at = CURRENT_TIMESTAMP
          WHERE id = ?`,
@@ -1071,6 +1112,8 @@ const createDatabaseClient = (config) => {
           content.title,
           content.slug,
           content.body,
+          content.status,
+          content.status,
           content.status,
           content.seoTitle || null,
           content.seoDescription || null,
@@ -1206,6 +1249,107 @@ const createDatabaseClient = (config) => {
     },
     async deleteExpiredSessions(now) {
       await query('DELETE FROM codexweb_sessions WHERE expires_at <= ?', [now])
+    },
+    async findActiveIpBlock(ipAddress, now) {
+      const rows = await query(
+        `SELECT ip_address, is_permanent, expires_at, created_at
+         FROM codexweb_ip_blocks
+         WHERE ip_address = ? AND (is_permanent = ? OR expires_at > ?)`,
+        [ipAddress, true, now],
+      )
+      return rows[0] || null
+    },
+    async listActiveIpBlocks(now) {
+      return query(
+        `SELECT ip_address, is_permanent, expires_at, created_at
+         FROM codexweb_ip_blocks
+         WHERE is_permanent = ? OR expires_at > ?
+         ORDER BY created_at DESC, ip_address ASC`,
+        [true, now],
+      )
+    },
+    async recordFailedLoginAttempt({ ipAddress, now, windowMs }) {
+      try {
+        await query(
+          `INSERT INTO codexweb_login_attempts
+           (ip_address, failed_attempts, window_started_at) VALUES (?, ?, ?)`,
+          [ipAddress, 1, now],
+        )
+      } catch (error) {
+        if (!isDuplicateEntryError(error)) throw error
+        const cutoff = now - windowMs
+        await query(
+          `UPDATE codexweb_login_attempts
+           SET failed_attempts = CASE WHEN window_started_at <= ? THEN 1 ELSE failed_attempts + 1 END,
+               window_started_at = CASE WHEN window_started_at <= ? THEN ? ELSE window_started_at END
+           WHERE ip_address = ?`,
+          [cutoff, cutoff, now, ipAddress],
+        )
+      }
+      const rows = await query(
+        'SELECT failed_attempts FROM codexweb_login_attempts WHERE ip_address = ?',
+        [ipAddress],
+      )
+      return Number(rows[0].failed_attempts)
+    },
+    async clearLoginAttempts(ipAddress) {
+      await query('DELETE FROM codexweb_login_attempts WHERE ip_address = ?', [ipAddress])
+    },
+    async createTemporaryIpBlock({ ipAddress, expiresAt }) {
+      const existing = await query(
+        'SELECT is_permanent FROM codexweb_ip_blocks WHERE ip_address = ?',
+        [ipAddress],
+      )
+      if (existing[0]) {
+        if (!existing[0].is_permanent) {
+          await query('UPDATE codexweb_ip_blocks SET expires_at = ? WHERE ip_address = ?', [
+            expiresAt,
+            ipAddress,
+          ])
+        }
+        return
+      }
+      try {
+        await query(
+          'INSERT INTO codexweb_ip_blocks (ip_address, is_permanent, expires_at) VALUES (?, ?, ?)',
+          [ipAddress, false, expiresAt],
+        )
+      } catch (error) {
+        if (!isDuplicateEntryError(error)) throw error
+        await query(
+          'UPDATE codexweb_ip_blocks SET expires_at = ? WHERE ip_address = ? AND is_permanent = ?',
+          [expiresAt, ipAddress, false],
+        )
+      }
+    },
+    async makeIpBlockPermanent(ipAddress) {
+      const existing = await query(
+        'SELECT ip_address FROM codexweb_ip_blocks WHERE ip_address = ?',
+        [ipAddress],
+      )
+      if (existing[0]) {
+        await query(
+          'UPDATE codexweb_ip_blocks SET is_permanent = ?, expires_at = NULL WHERE ip_address = ?',
+          [true, ipAddress],
+        )
+        return
+      }
+      try {
+        await query(
+          'INSERT INTO codexweb_ip_blocks (ip_address, is_permanent, expires_at) VALUES (?, ?, NULL)',
+          [ipAddress, true],
+        )
+      } catch (error) {
+        if (!isDuplicateEntryError(error)) throw error
+        await query(
+          'UPDATE codexweb_ip_blocks SET is_permanent = ?, expires_at = NULL WHERE ip_address = ?',
+          [true, ipAddress],
+        )
+      }
+    },
+    async deleteIpBlock(ipAddress) {
+      await query('DELETE FROM codexweb_ip_blocks WHERE ip_address = ?', [ipAddress])
+      await query('DELETE FROM codexweb_login_attempts WHERE ip_address = ?', [ipAddress])
     },
   }
 }

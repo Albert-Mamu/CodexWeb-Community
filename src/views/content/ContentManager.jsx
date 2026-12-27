@@ -60,6 +60,14 @@ const EMPTY_CONTENT = {
 
 const MAX_MEDIA_FILE_SIZE = 3 * 1024 * 1024
 
+const formatDate = (value) => {
+  if (!value) return ''
+  const date = new Date(value)
+  return Number.isNaN(date.getTime())
+    ? ''
+    : new Intl.DateTimeFormat('id-ID', { dateStyle: 'medium', timeStyle: 'short' }).format(date)
+}
+
 const slugify = (value) =>
   value
     .toLowerCase()
@@ -488,6 +496,7 @@ const ContentManager = () => {
                       <CTableHeaderCell scope="col">Title</CTableHeaderCell>
                       <CTableHeaderCell scope="col">Categories</CTableHeaderCell>
                       <CTableHeaderCell scope="col">Status</CTableHeaderCell>
+                      <CTableHeaderCell scope="col">Published</CTableHeaderCell>
                       <CTableHeaderCell scope="col" className="text-end">
                         Actions
                       </CTableHeaderCell>
@@ -544,6 +553,11 @@ const ContentManager = () => {
                           >
                             {item.status || 'draft'}
                           </CBadge>
+                        </CTableDataCell>
+                        <CTableDataCell>
+                          {formatDate(item.publishedAt) || (
+                            <span className="text-body-secondary">—</span>
+                          )}
                         </CTableDataCell>
                         <CTableDataCell className="text-end text-nowrap">
                           <CButton
