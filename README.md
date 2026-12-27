@@ -117,6 +117,13 @@ Please refer to the project's official documentation and licensing terms for fur
 
 ---
 
+## Updates
+### V.1.1
+1. Add the date, time, and author's name at the top of the article/page.
+2. Add an IP blacklist feature.
+3. Add a feature that limits login attempts to 5; if these fail, the IP address will be blocked for 1 hour.
+
+---
 
 **Youtube Video**  
 *https://youtu.be/JZERUfFuzJg*
