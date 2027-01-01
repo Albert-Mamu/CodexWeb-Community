@@ -118,6 +118,12 @@ Please refer to the project's official documentation and licensing terms for fur
 ---
 
 ## Updates
+
+### V.5.7.3
+1. Bug fixes from the previous version
+2. Adding a language setting feature
+3. Adding a 3rd party plugin upload feature
+
 ### V.5.7.2
 1. Add the date, time, and author's name at the top of the article/page.
 2. Add an IP blacklist feature.
